@@ -1,7 +1,7 @@
 .env
 .env.*
 !.env.example
-
+/logo.png
 /skill-lock.json
 .agents
 

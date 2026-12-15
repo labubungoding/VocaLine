@@ -1,6 +1,11 @@
 .venv
 venv
 .env
+.env.*
+.aws
+*.pem
+*.key
+credentials.json
 __pycache__
 **/__pycache__
 notebooks

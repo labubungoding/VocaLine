@@ -4,6 +4,14 @@ VocaLine provides patient tablets and a nurse station dashboard. Patients can ca
 
 The application consists of a browser frontend, a Node.js and TypeScript backend, a Python speech and language service, and PostgreSQL. VocaLine is a support tool and does not replace clinical assessment or hospital emergency procedures.
 
+## Security and privacy
+
+Do not commit `.env` files, credentials, private keys, production data, or patient information. The tracked `.env.example` files contain configuration placeholders only. Patient details have been redacted from the nurse dashboard, patient conversation, reminder, session-end, and tablet deactivation mockups. Review all sample data before using this project with real patient information.
+
+The project has no license for its original code or design assets. Public visibility does not grant permission to reuse them. Third-party model notices are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Confirm that you have permission to publish and use all contributed code, designs, and data before deployment.
+
+For security reports, use GitHub's private vulnerability reporting for this repository if it is enabled. Do not post credentials, patient information, or exploitable details in a public issue.
+
 ## Collaborators
 
 | Name | Role | Contribution |

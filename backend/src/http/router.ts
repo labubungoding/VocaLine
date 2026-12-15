@@ -72,8 +72,6 @@ export interface RouterOptions {
 function clientIp(req: IncomingMessage): string {
   const cf = req.headers['cf-connecting-ip'];
   if (typeof cf === 'string' && cf) return cf.trim();
-  const xff = req.headers['x-forwarded-for'];
-  if (typeof xff === 'string' && xff) return xff.split(',')[0].trim();
   return req.socket.remoteAddress || 'unknown';
 }
 
