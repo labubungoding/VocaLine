@@ -1,30 +1,25 @@
-# Kontrak API ml-service
+# ML Service API Contract
 
-Dokumen ini mencatat kontrak endpoint yang dipakai frontend/backend. Alur lengkap dan endpoint lain (`/process-audio`,
-`/converse-stream`, `/greeting`, `/reminder`, `/reset-session`) ada di `README.md` dan `docs/integrasi.md`.
+This document describes the endpoints used by the frontend and backend. The full flow and other endpoints (`/process-audio`, `/converse-stream`, `/greeting`, `/reminder`, and `/reset-session`) are described in [the integration guide](integrasi.md).
 
-Semua endpoint kecuali `/health` wajib membawa header `X-API-Key` (sama dengan `ML_API_KEY` di `.env`).
-Kunci ini hanya disimpan Edge Function, **tidak pernah** di tablet atau di kode frontend.
+Inference and data endpoints require the `X-API-Key` header, matching `ML_API_KEY` in `.env`. The key is held by the backend and must never be stored on the tablet or in frontend code. `/health`, FastAPI's API documentation, and the optional `/demo` page do not use this header. `/demo` is served only when `VINE_DEMO_PAGE=1`.
 
-| Kode | Arti |
+| Status | Meaning |
 | --- | --- |
-| 401 | `X-API-Key` salah atau tidak ada |
-| 503 | `ML_API_KEY` belum diisi di server |
-
----
+| 401 | `X-API-Key` is missing or incorrect |
+| 503 | `ML_API_KEY` is not configured on the server |
 
 ## `GET /pengaturan-suara`
 
-Semua angka suara Vine dan VAD (deteksi bicara) untuk frontend, dari `config/suara.yaml`.
-**Frontend wajib memuat pengaturan dari endpoint ini saat start** (saat aplikasi tablet dibuka / sesi pasien
-dimulai) dan tidak boleh menulis angka suara/VAD sendiri. Cara memakainya: `docs/PANDUAN_FRONTEND.md`.
+Returns the Vine voice and voice activity detection (VAD) settings from `config/suara.yaml`.
+The frontend must load these settings when it starts and must not hard-code voice or VAD values.
+See the [frontend guide](PANDUAN_FRONTEND.md) for usage.
 
-- Header: `X-API-Key` (lewat Edge Function, lihat di atas)
-- Body: tidak ada
-- Dibaca ulang dari file setiap permintaan: perubahan `config/suara.yaml` langsung berlaku di start berikutnya,
-  server tidak perlu dinyalakan ulang.
+- Header: `X-API-Key` (sent by the backend; see above)
+- Body: none
+- The YAML file is read on each request. Changes apply on the next request without restarting the server.
 
-### Jawaban 200
+### Example response (`200`)
 
 ```json
 {
@@ -54,33 +49,33 @@ dimulai) dan tidak boleh menulis angka suara/VAD sendiri. Cara memakainya: `docs
 }
 ```
 
-Nilai di atas adalah nilai saat dokumen ini ditulis. Selalu pakai nilai dari jawaban, bukan dari dokumen ini.
+Values above are examples and may change. Always use the values returned by the endpoint.
 
-| Field | Arti |
+| Field | Meaning |
 | --- | --- |
-| `ekspresi.<ekspresi>.pitch/rate` | Nada dan pengali kecepatan per ekspresi Vine (`senang`, `antusias`, `empati`, `tenang`, `bercanda`, `serius`, `netral`) |
-| `persona.<persona>.pitch/rate` | Penyesuaian nada (ditambah) dan kecepatan (dikali) per persona |
-| `batas.rate`, `batas.pitch` | Batas akhir rate/pitch setelah rumus |
-| `vad.diam_selesai_ms.<persona>` | Diam selama ini setelah pasien bicara = selesai bicara (`redemptionMs` di vad-web) |
-| `vad.diam_manual_ms` | Rentang isian manual diam (hanya halaman uji) |
-| `vad.min_bicara_ms` | Suara lebih pendek diabaikan (batuk, "eh") (`minSpeechMs`) |
-| `vad.pad_awal_ms` | Audio sebelum awal bicara yang ikut dikirim (`preSpeechPadMs`) |
-| `vad.ambang_bicara` | Peluang bicara untuk mulai bicara (`positiveSpeechThreshold`) |
+| `ekspresi.<ekspresi>.pitch/rate` | Vine pitch and speech-rate multiplier for each expression (`senang`, `antusias`, `empati`, `tenang`, `bercanda`, `serius`, `netral`) |
+| `persona.<persona>.pitch/rate` | Per-persona pitch adjustment (added) and speech-rate adjustment (multiplied) |
+| `batas.rate`, `batas.pitch` | Final rate and pitch limits after applying the formula |
+| `vad.diam_selesai_ms.<persona>` | Silence after speech before the utterance is considered complete (`redemptionMs` in vad-web) |
+| `vad.diam_manual_ms` | Manual silence range, for the test page only |
+| `vad.min_bicara_ms` | Ignore speech shorter than this duration, such as a cough or "um" (`minSpeechMs`) |
+| `vad.pad_awal_ms` | Audio included from before speech starts (`preSpeechPadMs`) |
+| `vad.ambang_bicara` | Speech probability needed to start speech (`positiveSpeechThreshold`) |
 | `vad.selisih_ambang_diam`, `vad.ambang_diam_min` | `negativeSpeechThreshold = max(ambang_diam_min, ambang_bicara - selisih_ambang_diam)` |
-| `vad.barge_in_ms`, `vad.ambang_barge_in` | Pasien memotong Vine jika bicara terus-menerus selama `barge_in_ms` dengan peluang >= `ambang_barge_in` |
-| `vad.laju_sampel_hz` | Laju sampel audio yang dikirim ke server. Selalu 16000 (ditentukan model) |
-| `filler.filler_ms` | Filler diucapkan jika kalimat pertama belum tiba selama ini setelah pasien selesai bicara |
-| `filler.ekspresi`, `filler.kalimat.<persona>` | Ekspresi dan pilihan kalimat filler (`{sapaan}` = "Pak", "Bu", ...) |
-| `mesin_suara.jeda_setelah_batal_ms` | Tunda `speak()` selama ini setelah `cancel()` (mesin suara browser bisa macet) |
-| `mesin_suara.batas_macet_ms` | Ucapan terdepan belum berbunyi selama ini = mesin suara macet, ulangi antrian |
-| `mesin_suara.periksa_ms` | Interval pemeriksaan mesin suara |
-| `perintah_suara.*` | Nilai awal dan langkah untuk perintah "kecilkan/besarkan suara", "bicara pelan-pelan" |
-| `rekaman.min_ukuran_byte` | Rekaman tombol bicara yang lebih kecil dianggap terlalu pendek |
-| `kecepatan_persona.<persona>` | Kecepatan dasar per persona (sama dengan `kecepatan_bicara` di jawaban lain), untuk filler/tombol darurat sebelum server menjawab |
+| `vad.barge_in_ms`, `vad.ambang_barge_in` | Continuous speech duration and probability required for the patient to interrupt Vine |
+| `vad.laju_sampel_hz` | Audio sample rate sent to the server; the model requires 16000 Hz |
+| `filler.filler_ms` | Wait time before speaking a filler if the first response sentence has not arrived |
+| `filler.ekspresi`, `filler.kalimat.<persona>` | Filler expression and sentence choices (`{sapaan}` is a form of address such as "Pak" or "Bu") |
+| `mesin_suara.jeda_setelah_batal_ms` | Delay after `cancel()` before calling `speak()` to avoid browser speech engine stalls |
+| `mesin_suara.batas_macet_ms` | Time before an unspoken leading queue item is treated as stalled and retried |
+| `mesin_suara.periksa_ms` | Speech engine check interval |
+| `perintah_suara.*` | Initial values and step sizes for voice commands to change volume or slow speech |
+| `rekaman.min_ukuran_byte` | Recordings smaller than this are treated as too short |
+| `kecepatan_persona.<persona>` | Base speech rate per persona, used for fillers and emergency speech before a server response arrives |
 
-### Galat
+### Errors
 
-| Kode | Arti | Yang dilakukan frontend |
+| Status | Meaning | Frontend behavior |
 | --- | --- | --- |
-| 401 / 503 | Kunci salah / belum diisi | Tampilkan galat konfigurasi |
-| 500 | `config/suara.yaml` rusak (`detail` menyebut bagian yang salah) | Pakai pengaturan terakhir yang berhasil dimuat (lihat panduan frontend) |
+| 401 / 503 | Key is incorrect or missing | Show a configuration error |
+| 500 | `config/suara.yaml` is invalid; `detail` identifies the problem | Use the last successfully loaded settings, as described in the frontend guide |

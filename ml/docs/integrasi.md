@@ -1,212 +1,102 @@
-# Integrasi ml-service untuk tim frontend dan backend
+# ML Service Integration
 
-Dokumen ini menjelaskan cara tablet pasien dan Edge Function memakai ml-service. Detail field ada di README dan di `http://<alamat-ml>/docs`.
+This guide describes how the VocaLine backend and patient tablet use the ML service. The API field definitions are in [`src/api/schemas.py`](../src/api/schemas.py); the service API contract is in [API_KONTRAK.md](API_KONTRAK.md).
 
-## Gambaran alur
+## Request flow
 
+```text
+Patient tablet --audio and tablet token--> VocaLine backend --X-API-Key--> ML service
+      ^                                      |                                |
+      |                                      +--save alarm and notify nurses--+
+      +---------------- reply and alarm status ------------------------------+
 ```
-Tablet pasien ──audio──> Edge Function ──X-API-Key──> ml-service (laptop, lewat Cloudflare Tunnel)
-      ^                       │
-      │                       ├─ level_alarm merah/oranye → simpan ke tabel alarm → Realtime → dashboard perawat
-      └──balasan_teks/audio───┘
+
+The tablet does not call the ML service directly. The backend keeps `ML_API_KEY`, loads patient context, and decides when to create an alarm. The on-screen emergency button uses the backend alarm API and does not depend on ML availability.
+
+## Patient tablet API
+
+The tablet sends one utterance at a time to `POST /api/tablet/utterance` with its registered tablet bearer token:
+
+```json
+{
+  "audio": "<base64 audio>",
+  "retryCount": 0
+}
 ```
 
-Tablet **tidak pernah** memanggil ml-service langsung. Semua lewat Edge Function, supaya `ML_API_KEY` tidak ada di tablet.
+The backend adds the bed ID, patient age, persona, and preferred name before forwarding audio to the ML service's `POST /process-audio` endpoint. The browser may record WebM/Opus; the ML service converts supported audio formats. Request size is limited by the backend configuration `MAX_AUDIO_BYTES`.
 
-## Frontend (tablet pasien)
+The tablet uses browser voice activity detection to decide when an utterance is complete. It must not record Vine's own speech as patient input. Vine-off mode still listens for the wake phrase; the backend uses the ML stream's `analisis` event to transcribe and check that phrase without waiting for a generated reply.
 
-### 1. Merekam ucapan
+The tablet loads voice and VAD settings from `GET /api/tablet/voice-settings` using its bearer token. The backend requests `GET /pengaturan-suara` from the ML service using `X-API-Key`. See [the frontend guide](PANDUAN_FRONTEND.md) for applying these values.
 
-- Pakai `MediaRecorder`. Format WebM/Opus bawaan browser boleh langsung dikirim, ml-service yang mengonversi.
-- Kirim **satu ucapan per permintaan**, bukan rekaman terus-menerus. Untuk tahu kapan pasien selesai bicara, pakai VAD di browser, misalnya paket `@ricky0123/vad-web` (Silero VAD versi web). Rekam saat `onSpeechStart`, kirim saat `onSpeechEnd`.
-- Rekaman lebih dari 30 detik akan dipotong server, dan yang dipakai bagian akhirnya.
-- Minta izin mikrofon sekali di awal, dan tahan layar tetap menyala dengan `navigator.wakeLock.request("screen")`.
+The response from `/api/tablet/utterance` includes `transcript`, `reply`, `emotion`, `expression`, `retry`, `command`, `offerNurse`, `alarm`, and `meta`. If the ML result maps to red or orange, the backend stores an alarm and notifies connected nurse clients. The application's alarm levels are red, orange, and green; test alarms use a separate value.
 
-### 2. Mode Vine aktif dan Vine off
+The emergency button sends `POST /api/tablet/alarms` directly. It remains available if the ML service is unavailable. When the tablet is offline, its interface can queue an alarm and send it after reconnecting.
 
-| Mode | Yang mendengar | Dikirim ke server |
-| --- | --- | --- |
-| Vine aktif | VAD browser + wake word | Setiap ucapan |
-| Vine off | Wake word saja ("Vine on") | Tidak ada |
+## Voice and response fields
 
-Wake word dipasang di browser (Porcupine Web atau openWakeWord ONNX, lihat `training/train_wakeword.py`). Jika jawaban server berisi `perintah: "vine_off"`, frontend juga pindah ke mode off. Tombol darurat selalu tampil di kedua mode dan **tidak lewat ml-service**: langsung tulis alarm merah ke Supabase.
+For the full ML response, see `Jawaban` in `src/api/schemas.py`. Common fields:
 
-### 3. Memakai jawaban
-
-| Field | Yang dilakukan frontend |
+| Field | Frontend use |
 | --- | --- |
-| `balasan_teks` | Ucapkan. Jika `balasan_audio` tidak null, putar audio itu. Jika null, pakai Web Speech API |
-| `kecepatan_bicara` | Isi ke `utterance.rate` |
-| `visual_vine` | Ganti tampilan Vine: `kuning`, `biru`, `tenang`, `ramah` |
-| `perlu_tanya_ulang` | Jika true, kirim `jumlah_tanya_ulang + 1` pada ucapan berikutnya. Jika false, kembalikan ke 0 |
-| `perintah` | `volume_turun` / `volume_naik`: atur volume. `bicara_pelan`: kurangi `rate`. `vine_off`: masuk mode off. `diam`: hentikan suara yang sedang diputar |
-| `maksud = "tidak_ada_ucapan"` | Abaikan, jangan ucapkan apa-apa |
-| `ekspresi` | Ekspresi wajah Vine: `senang`, `antusias`, `empati`, `tenang`, `bercanda`, `serius`, `netral`. Merah selalu `tenang` (kalimat alarm di stream: `serius`) |
-| `waktu` | Opsional, untuk pemantauan. `{"stt_ms", "nlu_ms", "llm_pertama_ms", "llm_ms", "total_ms"}` dalam milidetik. `stt_ms` = 0 untuk `/process-text`. Di jalur JSON, `llm_pertama_ms` sama dengan `llm_ms` |
-| `penyedia` | Opsional, untuk pemantauan. `{"stt": "groq" \| "lokal" \| "-", "llm": "groq:<model>" \| "gemini:<model>" \| "template" \| "-"}`. `-` berarti tahap itu tidak dijalankan (misalnya perintah perangkat dijawab tanpa LLM) |
+| `balasan_teks` | Speak with Web Speech API, unless server audio is returned |
+| `balasan_audio` | Play the returned audio when not null |
+| `kecepatan_bicara` | Set the browser utterance rate |
+| `visual_vine` | Set Vine's visual state (`kuning`, `biru`, `tenang`, or `ramah`) |
+| `ekspresi` | Set Vine's expression (`senang`, `antusias`, `empati`, `tenang`, `bercanda`, `serius`, or `netral`) |
+| `perlu_tanya_ulang` | If true, increment `retryCount` for the next utterance; otherwise reset it to zero |
+| `perintah` | Handle supported device commands such as volume changes, slower speech, Vine on/off, repeat, or silence |
+| `maksud = "tidak_ada_ucapan"` | Ignore the response and do not speak |
+| `waktu`, `penyedia` | Optional processing-time and provider details for monitoring |
 
-Field `waktu` dan `penyedia` adalah tambahan. Semua field lama tetap ada dan artinya tidak berubah, termasuk `waktu_proses_ms` (sama dengan `waktu.total_ms`).
+The backend does not store the transcript or generated reply in the alarm row. Alarm summaries and other application records are stored according to the backend schema.
 
-Field permintaan `stt_provider` dan `llm_provider` hanya untuk halaman uji `/demo`. Edge Function **tidak perlu** mengirimnya; jika `VINE_DEMO_PAGE=0`, server mengabaikannya.
+## ML service streaming endpoint
 
-Contoh Web Speech API:
+The ML service exposes `POST /converse-stream`. The request contains the same patient fields as `/process-audio`, plus exactly one of `audio` (base64) or `teks`:
 
-```js
-function ucapkan(teks, kecepatan) {
-  const u = new SpeechSynthesisUtterance(teks);
-  u.lang = "id-ID";
-  u.rate = kecepatan;
-  const suaraIndonesia = speechSynthesis.getVoices().find(v => v.lang.startsWith("id"));
-  if (suaraIndonesia) u.voice = suaraIndonesia;
-  speechSynthesis.cancel();
-  speechSynthesis.speak(u);
+```json
+{
+  "id_kasur": "B2-204-1",
+  "audio": "<base64 audio>",
+  "umur": 68,
+  "persona": "lansia",
+  "nama_panggilan": "Pak Yusuf",
+  "jumlah_tanya_ulang": 0
 }
 ```
 
-Jangan rekam saat Vine sedang bicara, supaya suara Vine tidak ikut terkirim sebagai ucapan pasien.
+This endpoint returns Server-Sent Events (`Content-Type: text/event-stream`). Events are sent in this order:
 
-### 4. Mode streaming: `POST /converse-stream` (disarankan)
+| Event | Meaning |
+| --- | --- |
+| `analisis` | Local transcription, intent, and alarm analysis. Sent before the generated reply. |
+| `kalimat` | Zero or more complete response sentences, in order. |
+| `selesai` | Final reply and processing metadata. |
+| `galat` | An unexpected error. The stream then closes; any alarm already raised remains valid. |
 
-Alarm sampai lebih dulu, dan tablet bisa mulai bicara setelah kalimat pertama tanpa menunggu balasan lengkap.
+An `analisis` event may be followed directly by `selesai` when no speech is detected. The final alarm level cannot be lower than the level in `analisis`. Malformed audio and invalid request data return HTTP 422 before streaming begins; unavailable speech processing returns HTTP 503 before streaming begins.
 
-Body sama dengan `/process-audio`, tetapi isi **salah satu**: `audio` (base64) atau `teks`. Jika keduanya kosong atau keduanya diisi, server membalas 422. Audio rusak tetap dibalas HTTP 422, dan STT mati tetap 503, sebelum stream dimulai.
+The current backend uses `/process-audio` for normal tablet conversation. It reads the `analisis` event from `/converse-stream` in Vine-off mode to check for the wake phrase. The stream API remains available for other backend integrations.
 
-Jawaban berupa Server-Sent Events (`Content-Type: text/event-stream`). Setiap event berbentuk:
+ML inference and data endpoints require `X-API-Key`. `/health`, FastAPI's API documentation, and `/demo` do not use this header. The demo page is served only when `VINE_DEMO_PAGE=1`. Provider overrides (`stt_provider` and `llm_provider`) are for the demo page only and are ignored when `VINE_DEMO_PAGE=0`.
 
-```
-event: <nama>
-data: <JSON satu baris>
+## Greetings and reminders
 
-```
+The backend calls the ML service for greetings and reminders:
 
-| Event | Kapan | Isi `data` | Yang dilakukan |
-| --- | --- | --- | --- |
-| `analisis` | Selalu pertama, **sebelum** LLM dipanggil | `teks_pasien`, `skor_keyakinan`, `maksud`, `level_alarm`, `ringkasan_alarm`, `emosi`, `visual_vine`, `perlu_tanya_ulang`, `perintah`, `waktu {stt_ms, nlu_ms}`, `penyedia {stt}` | Backend: jika `level_alarm` merah/oranye, **tulis alarm sekarang**. Tablet: tampilkan visual, jalankan `perintah`, atur `jumlah_tanya_ulang` |
-| `kalimat` | 0 kali atau lebih, berurutan. Jika level lokal merah/oranye, kalimat 0 adalah kalimat alarm dan dikirim langsung setelah `analisis` | `teks`, `urutan` (0, 1, ...), `kecepatan_bicara`, `ekspresi` | Tablet: masukkan ke antrian ucapan, langsung diucapkan; ganti ekspresi Vine |
-| `selesai` | Selalu terakhir (jika tidak ada galat) | `balasan_teks` (lengkap), `sumber_balasan`, `ekspresi`, `level_alarm` (akhir), `ringkasan_alarm`, `kecepatan_bicara`, `penyedia {stt, llm}`, `waktu {stt_ms, nlu_ms, llm_pertama_ms, llm_total_ms, total_ms}` | Backend: jika `level_alarm` **naik** dibanding `analisis` (LLM menemukan tanda bahaya), tulis alarm tambahan |
-| `galat` | Jika terjadi galat tak terduga; stream lalu ditutup | `pesan`, `jenis` | Tablet: tampilkan Vine istirahat. Alarm dari `analisis` tetap berlaku |
-
-Catatan:
-- Level alarm di `selesai` tidak pernah lebih rendah dari `analisis`.
-- `maksud = "tidak_ada_ucapan"` → `analisis` lalu `selesai` tanpa `kalimat`. Abaikan.
-- Jangan simpan `teks_pasien`, `kalimat`, atau `balasan_teks` ke database.
-- Suara di tablet: nada/kecepatan per `ekspresi`, penyesuaian persona, filler ("Hmm...", "Iya, Pak...") dan semua
-  angka VAD ada di `config/suara.yaml`. Tablet **wajib memuatnya dari `GET /pengaturan-suara` saat start** (lewat
-  Edge Function), tanpa angka tertulis di kode: `docs/API_KONTRAK.md`, `docs/PANDUAN_FRONTEND.md`.
-  Contoh pemakaian lengkap di `src/api/demo.html` (`muatPengaturanSuara`, `buatUcapan`, `prosesStream`).
-  Filler hanya untuk level hijau; tunggu event `analisis` dulu, dan batalkan filler yang belum terdengar
-  saat kalimat pertama tiba.
-- Mode ngobrol (mic terus mendengar) dan barge-in: contoh lengkap di `src/api/demo.html` (bagian MODE NGOBROL),
-  pengaturan di `config/suara.yaml` bagian `vad` (lewat `GET /pengaturan-suara`). Aturan penting:
-  - Ucapan yang dimulai saat Vine bicara diabaikan, kecuali pasien bicara terus >= `vad.barge_in_ms` (barge-in): hentikan
-    suara, kosongkan antrian, batalkan stream (`AbortController`), lalu kirim ucapan baru.
-  - Kalimat alarm merah (kalimat 0) tidak pernah dipotong. Ucapan pasien selama alarm diproses setelah alarm selesai.
-  - Web Speech API bisa macet jika `speak()` dipanggil tepat setelah `cancel()`. Beri jeda `mesin_suara.jeda_setelah_batal_ms`.
-  - Tombol darurat tetap menulis alarm langsung ke Supabase, tidak lewat ml-service.
-- `stt_provider`/`llm_provider` hanya untuk halaman `/demo`, tidak perlu dikirim.
-
-Contoh membaca stream di browser (`EventSource` tidak bisa POST dengan header, jadi pakai `fetch`). Di produksi, tablet memanggil Edge Function, dan Edge Function meneruskan `res.body` apa adanya (`return new Response(res.body, { headers: { "Content-Type": "text/event-stream" } })`):
-
-```js
-async function converseStream(url, body, padaEvent) {
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" /* + header otentikasi Edge Function */ },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) throw new Error(`ml-service ${res.status}`);
-  const pembaca = res.body.getReader();
-  const dekoder = new TextDecoder();
-  let sisa = "";
-  for (;;) {
-    const { value, done } = await pembaca.read();
-    if (done) break;
-    sisa += dekoder.decode(value, { stream: true });
-    let batas;
-    while ((batas = sisa.indexOf("\n\n")) >= 0) {
-      const blok = sisa.slice(0, batas);
-      sisa = sisa.slice(batas + 2);
-      let nama = "", data = "";
-      for (const b of blok.split("\n")) {
-        if (b.startsWith("event:")) nama = b.slice(6).trim();
-        else if (b.startsWith("data:")) data += b.slice(5).trim();
-      }
-      if (nama) padaEvent(nama, JSON.parse(data || "{}"));
-    }
-  }
-}
-
-// Pemakaian di tablet
-speechSynthesis.cancel();
-await converseStream(ML_EDGE_URL, { id_kasur, audio, umur, nama_panggilan, persona, jumlah_tanya_ulang },
-  (nama, d) => {
-    if (nama === "analisis") { aturVisual(d.visual_vine); jalankanPerintah(d.perintah); }
-    if (nama === "kalimat") {
-      const u = new SpeechSynthesisUtterance(d.teks);
-      u.lang = "id-ID"; u.rate = d.kecepatan_bicara;
-      speechSynthesis.speak(u);       // antre otomatis, kalimat pertama langsung diucapkan
-    }
-    if (nama === "galat") tampilkanVineIstirahat();
-  });
-```
-
-Di Edge Function, alarm bisa ditulis saat event `analisis` tiba sambil tetap meneruskan stream ke tablet.
-
-### 5. Jika ml-service tidak bisa dihubungi
-
-Tampilkan Vine dalam keadaan "istirahat", dan biarkan tombol darurat tetap berfungsi. Jangan blokir tampilan.
-
-## Backend (Supabase Edge Function)
-
-### Kapan memanggil endpoint mana
-
-| Kejadian | Endpoint | Catatan |
+| Application event | ML endpoint | Notes |
 | --- | --- | --- |
-| Pasien bicara | `POST /converse-stream` (disarankan) atau `POST /process-audio` | Hitung `persona` dari umur dan tabel `pengaturan`, sertakan `nama_panggilan`. Untuk stream, tulis alarm saat event `analisis` |
-| Perawat menekan Aktifkan tablet | `POST /greeting` | Kirim hasilnya ke tablet lewat Realtime |
-| Jam pengingat tiba (pg_cron) | `POST /reminder` | `jenis`: `makan_pagi`, `makan_siang`, `makan_malam`, `kunjungan_dokter`, `lainnya` |
-| Perawat menekan Pasien pulang | `POST /reset-session` | Setelah data pasien dihapus |
+| Nurse activates a patient tablet | `POST /greeting` | The backend sends the patient and persona context to the tablet. |
+| A configured schedule is due | `POST /reminder` | Types include `makan_pagi`, `makan_siang`, `makan_malam`, `kunjungan_dokter`, and `lainnya`. |
+| Patient session ends | `POST /reset-session` | Clears ML conversation state for that bed. |
 
-### Setelah `/process-audio`
+## Errors and fallback behavior
 
-- Jika `level_alarm` = `merah` atau `oranye`: tulis ke tabel `alarm` (waktu, kamar, level, `ringkasan_alarm`). Dashboard perawat menerima lewat Realtime.
-- Jika ml-service ragu apakah keluhan dialami sekarang (mis. "dada saya sesak mikirin biaya"), `level_alarm` tetap `hijau` dan `balasan_teks` berisi pertanyaan konfirmasi ("Sekarang Bapak merasa sesak?"). Jika pasien menjawab "iya" di giliran berikutnya, jawaban itu yang membawa `level_alarm` merah/oranye dengan `ringkasan_alarm` "Pasien membenarkan ... saat ditanya Vine". Backend tidak perlu perubahan.
-- **Jangan simpan** `teks_pasien` dan `balasan_teks` ke database. Cukup diteruskan ke tablet.
-
-### Contoh Edge Function
-
-```ts
-const ML_URL = Deno.env.get("ML_URL")!;      // https://ml.domain-kalian.com
-const ML_KEY = Deno.env.get("ML_API_KEY")!;
-
-async function panggilML(path: string, body: unknown) {
-  const res = await fetch(`${ML_URL}${path}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "X-API-Key": ML_KEY },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(20_000),
-  });
-  if (!res.ok) throw new Error(`ml-service ${res.status}: ${await res.text()}`);
-  return res.json();
-}
-
-// pasien bicara
-const hasil = await panggilML("/process-audio", {
-  id_kasur, audio, umur, nama_panggilan, persona, jumlah_tanya_ulang,
-});
-if (hasil.level_alarm !== "hijau") {
-  await supabase.from("alarm").insert({
-    id_kasur, level: hasil.level_alarm, ringkasan: hasil.ringkasan_alarm,
-  });
-}
-```
-
-### Kode status dari ml-service
-
-| Kode | Arti | Tindakan |
+| HTTP status | Meaning | Application behavior |
 | --- | --- | --- |
-| 200 | Berhasil | Pakai jawaban |
-| 401 | `X-API-Key` salah | Cek kunci di Edge Function |
-| 422 | Audio rusak atau data tidak lengkap | Minta tablet merekam ulang |
-| 503 | Whisper tidak aktif, atau `ML_API_KEY` belum diisi di server | Hubungi tim ML |
-| Timeout | Laptop mati atau tunnel putus | Tablet tampilkan Vine istirahat, tombol darurat tetap jalan |
+| 401 | ML API key is missing or incorrect | Check `ML_API_KEY` in the backend and ML service configuration. |
+| 422 | Invalid request or unsupported audio | Ask the patient to repeat the utterance. |
+| 503 | ML service or speech provider is unavailable | Show the resting state; keep the emergency button available. |
+| Timeout | The ML service did not respond within `ML_TIMEOUT` | Show the resting state; keep the emergency button available. |

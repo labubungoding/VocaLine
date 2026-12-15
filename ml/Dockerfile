@@ -12,11 +12,11 @@ RUN apt-get update \
  && useradd --create-home --uid 10001 app
 
 WORKDIR /app
-COPY requirements.txt constraints-docker.txt ./
+COPY requirements-runtime.txt constraints-docker.txt ./
 
 ARG INSTALL_PIPER=0
 RUN pip install --index-url https://download.pytorch.org/whl/cpu torch torchaudio \
- && grep -viE '^piper-tts' requirements.txt > /tmp/requirements-docker.txt \
+ && grep -viE '^piper-tts' requirements-runtime.txt > /tmp/requirements-docker.txt \
  && pip install -r /tmp/requirements-docker.txt -c constraints-docker.txt \
  && if [ "$INSTALL_PIPER" = "1" ]; then pip install piper-tts -c constraints-docker.txt; fi
 

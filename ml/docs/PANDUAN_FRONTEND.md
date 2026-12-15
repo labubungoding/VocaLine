@@ -1,36 +1,33 @@
-# Panduan frontend (tablet pasien)
+# Patient Tablet Frontend Guide
 
-Panduan singkat untuk tim frontend. Kontrak endpoint: `docs/API_KONTRAK.md`. Alur alarm, stream, dan Supabase:
-`docs/integrasi.md`. Contoh lengkap yang berjalan: halaman uji `src/api/demo.html` (`/demo`).
+For the API contract, see [API_KONTRAK.md](API_KONTRAK.md). The alarm, streaming, and service integration flow is described in [integrasi.md](integrasi.md). The runnable voice test page is `src/api/demo.html` (`/demo`).
 
-## Pengaturan suara: muat dari `GET /pengaturan-suara` saat start
+## Load voice settings at startup
 
-**Wajib:** saat aplikasi tablet dibuka dan setiap sesi pasien dimulai, muat semua angka suara dan VAD dari
-`GET /pengaturan-suara`. Jangan menulis angka suara/VAD langsung di kode frontend (diam akhir bicara, barge-in,
-filler, pitch/rate, dan seterusnya). Dengan begitu tim ML bisa menyetel `config/suara.yaml` tanpa rilis ulang tablet.
+**Required:** Load all voice and VAD settings from `GET /api/tablet/voice-settings` when the tablet app starts and whenever a patient session begins. Do not hard-code voice or VAD values in frontend code, including speech-end silence, barge-in, fillers, pitch, and rate. This lets the ML team tune `config/suara.yaml` without redeploying the tablet.
 
-- Panggil lewat Edge Function yang menambahkan header `X-API-Key`. Kunci tidak pernah disimpan di tablet.
-- Muat **sebelum** mic, Mode Ngobrol, atau suara Vine dinyalakan. Sebelum pengaturan termuat, mic jangan aktif.
-- Jika gagal (jaringan, 500): pakai pengaturan terakhir yang berhasil dimuat (simpan salinannya di penyimpanan
-  lokal tablet), lalu coba lagi. Jika belum pernah berhasil sama sekali, tampilkan galat dan jangan nyalakan mic.
-- **Tombol darurat tidak boleh bergantung pada pengaturan ini.** Tombol darurat menulis alarm langsung ke Supabase
-  dan tetap mengucapkan kalimat alarm dengan suara bawaan browser jika pengaturan belum ada.
+- Request the endpoint through the backend, which adds `X-API-Key`. Never store the key on the tablet.
+- Load settings **before** enabling the microphone, conversation mode, or Vine speech.
+- On a network or server error, use the last successfully loaded settings from local storage and retry. If settings have never loaded, show an error and keep the microphone disabled.
+- **The emergency button must not depend on these settings.** It sends an emergency alarm directly to the backend and can use the browser's default voice if settings are unavailable.
 
 ```js
 let SUARA = null;
 async function muatPengaturanSuara() {
-  // Edge Function meneruskan ke ml-service GET /pengaturan-suara dengan X-API-Key
-  const r = await fetch(EDGE_URL + "/pengaturan-suara", { headers: { Authorization: "Bearer " + tokenTablet } });
-  if (!r.ok) throw new Error("pengaturan suara gagal dimuat: HTTP " + r.status);
+  // The backend forwards this request to the ML service and adds X-API-Key.
+  const r = await fetch(API_URL + "/tablet/voice-settings", {
+    headers: { Authorization: "Bearer " + tokenTablet }
+  });
+  if (!r.ok) throw new Error("Could not load voice settings: HTTP " + r.status);
   SUARA = await r.json();
-  localStorage.setItem("vine-pengaturan-suara", JSON.stringify(SUARA));  // cadangan jika nanti gagal
+  localStorage.setItem("vine-pengaturan-suara", JSON.stringify(SUARA));
   return SUARA;
 }
 ```
 
-## Memakai pengaturan
+## Apply the settings
 
-Suara Vine (Web Speech API), untuk setiap kalimat dengan `ekspresi` dan `kecepatan_bicara` dari server:
+For each Web Speech API sentence, apply the expression and speech rate returned by the server:
 
 ```js
 const e = SUARA.ekspresi[ekspresi] || SUARA.ekspresi.netral;
@@ -39,7 +36,7 @@ u.rate  = clamp(kecepatan_bicara * e.rate * p.rate * kecepatanTambahan, SUARA.ba
 u.pitch = clamp(e.pitch + p.pitch, SUARA.batas.pitch.min, SUARA.batas.pitch.maks);
 ```
 
-VAD mode ngobrol (`@ricky0123/vad-web`, model Silero v5):
+Conversation-mode VAD (`@ricky0123/vad-web`, Silero v5):
 
 ```js
 const v = SUARA.vad;
@@ -47,23 +44,18 @@ vad.MicVAD.new({
   model: "v5",
   positiveSpeechThreshold: v.ambang_bicara,
   negativeSpeechThreshold: Math.max(v.ambang_diam_min, v.ambang_bicara - v.selisih_ambang_diam),
-  redemptionMs: v.diam_selesai_ms[persona],   // remaja 1000, dewasa 1200, lansia 1600 (saat ditulis)
+  redemptionMs: v.diam_selesai_ms[persona],
   minSpeechMs: v.min_bicara_ms,
   preSpeechPadMs: v.pad_awal_ms,
   // ...
 });
-// Lama audio: jumlahSampel * 1000 / v.laju_sampel_hz (ms). WAV ke server: mono, v.laju_sampel_hz.
+// Audio duration in ms: sampleCount * 1000 / v.laju_sampel_hz. Send mono WAV at this sample rate.
 ```
 
-Aturan lain yang memakai pengaturan ini (contoh lengkap di `demo.html`):
+Other behavior that uses these settings (see `demo.html` for a complete example):
 
-- **Barge-in:** ucapan yang dimulai saat Vine bicara diabaikan, kecuali pasien bicara terus-menerus selama
-  `vad.barge_in_ms` dengan peluang >= `vad.ambang_barge_in`: hentikan suara, kosongkan antrian, batalkan stream.
-  Kalimat alarm merah tidak pernah dipotong.
-- **Filler:** jika kalimat pertama belum tiba `filler.filler_ms` setelah pasien selesai bicara dan level hijau,
-  ucapkan salah satu `filler.kalimat[persona]` dengan `filler.ekspresi` dan `kecepatan_persona[persona]`.
-- **Mesin suara:** tunda `speak()` selama `mesin_suara.jeda_setelah_batal_ms` setelah `cancel()`; jika ucapan
-  terdepan belum berbunyi setelah `mesin_suara.batas_macet_ms`, ulangi antrian.
-- **Perintah suara pasien** (`perintah` di jawaban): `volume_turun`/`volume_naik`/`bicara_pelan` memakai
-  `perintah_suara`. Mulai sesi dengan `volume_awal` dan `kecepatan_awal`.
-- Persona diambil dari jawaban server atau pilihan perawat; `diam_selesai_ms` ikut persona pasien saat itu.
+- **Barge-in:** Ignore speech that starts while Vine is talking unless the patient continues speaking for `vad.barge_in_ms` with probability at least `vad.ambang_barge_in`. Stop speech, clear the queue, and cancel the stream. Never interrupt the red alarm sentence.
+- **Filler:** If the first response sentence has not arrived after `filler.filler_ms`, and the alarm level is green, speak a sentence from `filler.kalimat[persona]` using `filler.ekspresi` and `kecepatan_persona[persona]`.
+- **Speech engine:** Wait `mesin_suara.jeda_setelah_batal_ms` after `cancel()` before calling `speak()`. If the first queued sentence has not started after `mesin_suara.batas_macet_ms`, retry the queue.
+- **Patient voice commands** (`perintah` in the response): `volume_turun`, `volume_naik`, and `bicara_pelan` use `perintah_suara`. Start the session with `volume_awal` and `kecepatan_awal`.
+- Use the current patient's persona when applying `diam_selesai_ms`.
